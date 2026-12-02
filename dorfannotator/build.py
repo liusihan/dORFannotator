@@ -52,6 +52,7 @@ def parse_gtf_attributes(raw: str) -> dict[str, str]:
 
 
 THREE_PRIME_UTR_FEATURES = {"three_prime_UTR", "three_prime_utr", "3UTR", "UTR3"}
+FIVE_PRIME_UTR_FEATURES = {"five_prime_UTR", "five_prime_utr", "5UTR", "UTR5"}
 GENERIC_UTR_FEATURES = {"UTR", "utr"}
 
 
@@ -64,7 +65,7 @@ def parse_gtf(path: str | Path) -> dict[str, dict]:
             fields = line.rstrip("\n").split("\t")
             if len(fields) < 9:
                 continue
-            chrom, _, feature, start, end, _, strand, _, attrs_raw = fields
+            chrom, _, feature, start, end, _, strand, phase, attrs_raw = fields
             attrs = parse_gtf_attributes(attrs_raw)
             transcript_id = attrs.get("transcript_id")
             if feature == "transcript":
@@ -80,8 +81,12 @@ def parse_gtf(path: str | Path) -> dict[str, dict]:
                     "chrom": chrom,
                     "strand": strand,
                     "utr3": [],
+                    "utr5": [],
+                    "exons": [],
                     "utr_generic": [],
                     "cds": [],
+                    "start_codon": [],
+                    "stop_codon": [],
                     "is_mane": False,
                 },
             )
@@ -92,22 +97,38 @@ def parse_gtf(path: str | Path) -> dict[str, dict]:
                 record["is_mane"] = True
             if feature in THREE_PRIME_UTR_FEATURES:
                 record["utr3"].append((int(start), int(end)))
+            elif feature in FIVE_PRIME_UTR_FEATURES:
+                record["utr5"].append((int(start), int(end)))
+            elif feature == "exon":
+                record["exons"].append((int(start), int(end)))
             elif feature in GENERIC_UTR_FEATURES:
                 record["utr_generic"].append((int(start), int(end)))
             elif feature == "CDS":
-                record["cds"].append((int(start), int(end)))
+                record["cds"].append((int(start), int(end), int(phase) if phase in {"0", "1", "2"} else 0))
+            elif feature in {"start_codon", "stop_codon"}:
+                record[feature].append((int(start), int(end)))
     for record in transcripts.values():
         generic = record.pop("utr_generic", [])
         if generic and record["cds"]:
-            cds_max_end = max(end for _, end in record["cds"])
-            cds_min_start = min(start for start, _ in record["cds"])
+            cds_max_end = max(end for _, end, _ in record["cds"])
+            cds_min_start = min(start for start, _, _ in record["cds"])
             for seg_start, seg_end in generic:
                 if record["strand"] == "+":
-                    if seg_start > cds_max_end:
-                        record["utr3"].append((seg_start, seg_end))
+                    if seg_end > cds_max_end:
+                        record["utr3"].append((max(seg_start, cds_max_end + 1), seg_end))
+                    elif seg_end < cds_min_start:
+                        record["utr5"].append((seg_start, seg_end))
                 else:
-                    if seg_end < cds_min_start:
-                        record["utr3"].append((seg_start, seg_end))
+                    if seg_start < cds_min_start:
+                        record["utr3"].append((seg_start, min(seg_end, cds_min_start - 1)))
+                    elif seg_start > cds_max_end:
+                        record["utr5"].append((seg_start, seg_end))
+        stop_positions = {pos for start, end in record["stop_codon"] for pos in range(start, end + 1)}
+        if len(stop_positions) == 3:
+            if record["strand"] == "+":
+                record["utr3"] = [(max(start, max(stop_positions) + 1), end) for start, end in record["utr3"] if end > max(stop_positions)]
+            else:
+                record["utr3"] = [(start, min(end, min(stop_positions) - 1)) for start, end in record["utr3"] if start < min(stop_positions)]
         record["utr3"] = sorted(set(record["utr3"]))
     return transcripts
 
@@ -131,7 +152,17 @@ def build_transcript(record: dict, fasta: dict[str, str], max_length: int = 303)
     cds_seq_parts: list[str] = []
     cds_pos: list[int] = []
     cds_segments = sorted(record["cds"], key=lambda item: item[0], reverse=(strand == "-"))
-    for start, end in cds_segments:
+    stop_positions = {pos for start, end in record.get("stop_codon", []) for pos in range(start, end + 1)}
+    coding_segments = [(start, end) for start, end, _ in cds_segments]
+    if len(stop_positions) == 3:
+        coding_segments.extend(record["stop_codon"])
+    merged = []
+    for start, end in sorted(set(coding_segments)):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    for start, end in sorted(merged, reverse=(strand == "-")):
         segment = fetch_sequence_any(fasta, chrom, start, end)
         if strand == "-":
             cds_seq_parts.append(revcomp(segment))
@@ -140,9 +171,39 @@ def build_transcript(record: dict, fasta: dict[str, str], max_length: int = 303)
             cds_seq_parts.append(segment)
             cds_pos.extend(range(start, end + 1))
     cds_seq = "".join(cds_seq_parts).upper()
+    start_positions = sorted({pos for start, end in record.get("start_codon", []) for pos in range(start, end + 1)}, reverse=(strand == "-"))
+    start_index = None
+    if len(start_positions) == 3 and start_positions[0] in cds_pos:
+        index = cds_pos.index(start_positions[0])
+        if cds_pos[index:index + 3] == start_positions:
+            start_index = index
     cds_tail_len = min(len(cds_seq), max_length)
     cds_tail = cds_seq[-cds_tail_len:] if cds_tail_len else ""
     cds_tail_pos = cds_pos[-cds_tail_len:] if cds_tail_len else []
+    tail_start = len(cds_seq) - cds_tail_len
+    prefix = cds_seq[max(0, tail_start - 4):tail_start]
+    prefix_pos = cds_pos[max(0, tail_start - 4):tail_start]
+    if len(prefix) < 4 and cds_pos:
+        upstream = []
+        for start, end in record.get("exons") or record.get("utr5", []):
+            if strand == "+":
+                end = min(end, cds_pos[0] - 1)
+            else:
+                start = max(start, cds_pos[0] + 1)
+            if start <= end:
+                upstream.append((start, end))
+        for start, end in sorted(set(upstream), reverse=(strand == "+")):
+            needed = 4 - len(prefix)
+            if strand == "+":
+                start = max(start, end - needed + 1)
+                prefix = fetch_sequence_any(fasta, chrom, start, end) + prefix
+                prefix_pos = list(range(start, end + 1)) + prefix_pos
+            else:
+                end = min(end, start + needed - 1)
+                prefix = revcomp(fetch_sequence_any(fasta, chrom, start, end)) + prefix
+                prefix_pos = list(range(end, start - 1, -1)) + prefix_pos
+            if len(prefix) == 4:
+                break
     utr_sequence = "".join(seq_parts).upper()
     return Transcript(
         transcript_id=record["transcript_id"],
@@ -153,10 +214,13 @@ def build_transcript(record: dict, fasta: dict[str, str], max_length: int = 303)
         utr_sequence=utr_sequence,
         utr_genomic_positions=tuple(pos),
         is_mane=bool(record.get("is_mane", False)),
-        orf_sequence=cds_tail + utr_sequence,
-        orf_genomic_positions=tuple(cds_tail_pos + pos),
-        utr_start_tx=len(cds_tail),
-        cds_tail_cds_start_offset=len(cds_seq) - cds_tail_len,
+        orf_sequence=prefix + cds_tail + utr_sequence,
+        orf_genomic_positions=tuple(prefix_pos + cds_tail_pos + pos),
+        utr_start_tx=len(prefix) + len(cds_tail),
+        cds_tail_cds_start_offset=tail_start - len(prefix),
+        context_prefix_len=len(prefix),
+        cds_start_phase=cds_segments[0][2] if cds_segments else 0,
+        start_codon_tx=start_index - tail_start + len(prefix) if start_index is not None else None,
     )
 
 
@@ -217,11 +281,13 @@ def read_translated_dorf(path: str | Path | None) -> set[tuple[str, str, str, in
 
 
 def classify_orf(transcript: Transcript, start_tx: int, end_tx: int) -> str:
+    if start_tx < transcript.context_prefix_len:
+        return ""
     stop_tx = end_tx - 3
     if start_tx >= transcript.utr_start_tx and stop_tx >= transcript.utr_start_tx:
         return "dORF"
-    if start_tx < transcript.utr_start_tx <= stop_tx:
-        if (transcript.cds_tail_cds_start_offset + start_tx) % 3 != 0:
+    if transcript.start_codon_tx is not None and transcript.start_codon_tx < start_tx < transcript.utr_start_tx <= stop_tx:
+        if (start_tx - transcript.start_codon_tx) % 3 != 0:
             return "doORF"
     return ""
 
@@ -244,7 +310,7 @@ def scan_dorfs(
     seq = transcript.orf_sequence or transcript.utr_sequence
     positions = transcript.orf_genomic_positions or transcript.utr_genomic_positions
     dorfs: list[DORF] = []
-    for start_tx in range(0, max(0, len(seq) - 2)):
+    for start_tx in range(transcript.context_prefix_len, max(0, len(seq) - 2)):
         codon = seq[start_tx : start_tx + 3]
         if codon not in starts:
             continue
@@ -319,7 +385,7 @@ def build_translated_dorfs(
             else:
                 start_tx, end_tx = pos_index[gend], pos_index[gstart] + 1
             seq = transcript.orf_sequence or transcript.utr_sequence
-            if not (0 <= start_tx < end_tx <= len(seq)):
+            if not (transcript.context_prefix_len <= start_tx < end_tx <= len(seq)):
                 continue
             sub = seq[start_tx:end_tx]
             if len(sub) < 3 or len(sub) % 3 != 0:
@@ -401,7 +467,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
             orf_sequence TEXT,
             orf_genomic_positions TEXT,
             utr_start_tx INTEGER,
-            cds_tail_cds_start_offset INTEGER
+            cds_tail_cds_start_offset INTEGER,
+            context_prefix_len INTEGER,
+            cds_start_phase INTEGER,
+            start_codon_tx INTEGER
         );
         CREATE TABLE dorfs (
             dorf_id TEXT PRIMARY KEY,
@@ -468,7 +537,7 @@ def write_database(
         )
         conn.executemany(
             """
-            INSERT INTO transcripts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO transcripts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -484,6 +553,9 @@ def write_database(
                     json.dumps(tx.orf_genomic_positions),
                     tx.utr_start_tx,
                     tx.cds_tail_cds_start_offset,
+                    tx.context_prefix_len,
+                    tx.cds_start_phase,
+                    tx.start_codon_tx,
                 )
                 for tx in transcripts
             ],
@@ -519,12 +591,17 @@ def write_database(
             ],
         )
         bin_rows = []
+        transcripts_by_id = {tx.transcript_id: tx for tx in transcripts}
         for dorf in dorfs:
-            pad_low = 6 if dorf.strand == "+" else 0
-            pad_high = 6 if dorf.strand == "-" else 0
+            pad_low = 4 if dorf.strand == "+" else 0
+            pad_high = 4 if dorf.strand == "-" else 0
             padded_start = max(1, dorf.genomic_start - pad_low)
             padded_end = dorf.genomic_end + pad_high
-            for bin_id in range(padded_start // bin_size, padded_end // bin_size + 1):
+            tx = transcripts_by_id[dorf.transcript_id]
+            positions = tx.orf_genomic_positions or tx.utr_genomic_positions
+            bins = set(range(padded_start // bin_size, padded_end // bin_size + 1))
+            bins.update(pos // bin_size for pos in positions[max(0, dorf.start_tx - 4):dorf.start_tx])
+            for bin_id in sorted(bins):
                 bin_rows.append((dorf.chrom, bin_id, dorf.dorf_id))
         conn.executemany("INSERT INTO dorf_bins VALUES (?, ?, ?)", bin_rows)
         transcript_bin_rows = []
@@ -635,6 +712,9 @@ def build_database(
     )
     dorfs = merge_dorfs(translated_dorfs, predicted)
     finalize_transcript_dorf_stats(dorfs)
+    incomplete = sum(len(dorf.kozak_sequence) != 8 for dorf in dorfs)
+    if incomplete:
+        logger.warning("Incomplete reference Kozak windows: %d ORFs; check transcript boundaries and GTF exon/UTR annotations", incomplete)
     logger.info("Writing database %s (%d transcripts, %d ORFs)", db_path, len(transcripts), len(dorfs))
     write_database(db_path, transcripts, dorfs, bin_size, min_length, max_length, tuple(start_codons), tuple(stop_codons))
     logger.info("Build complete")

@@ -43,8 +43,6 @@ PRIORITY = {
     "dSynonymous": 10,
 }
 
-KOZAK_RANK = {"strong": 0, "moderate": 1, "weak": 2}
-
 CODON_TABLE = {
     "TTT": "F",
     "TTC": "F",
@@ -117,10 +115,6 @@ def translate(seq: str) -> str:
     return "".join(CODON_TABLE.get(seq[index : index + 3], "X") for index in range(0, len(seq) - 2, 3))
 
 
-def aa(codon: str) -> str:
-    return CODON_TABLE.get(codon.upper(), "X")
-
-
 class Annotator:
     def __init__(
         self,
@@ -133,8 +127,7 @@ class Annotator:
         region: str | None = None,
         load_chromosomes: Iterable[str] | None = None,
         mane_only: bool = False,
-        include_predicted: bool = False,
-        evidence_only: bool = False,
+        filter_output: bool = False,
     ) -> None:
         self.db_path = str(db_path)
         self.conn = sqlite3.connect(self.db_path)
@@ -159,8 +152,7 @@ class Annotator:
                 load_source.append(self.region[0])
         self._load_chromosomes = {alias for chrom in load_source for alias in chrom_aliases(chrom)}
         self.mane_only = mane_only
-        self.include_predicted = include_predicted
-        self.evidence_only = evidence_only
+        self.filter_output = filter_output
         self.transcripts = self._load_transcripts()
         self._transcript_bounds = self._build_transcript_bounds()
         self.dorfs = self._load_dorfs()
@@ -228,6 +220,9 @@ class Annotator:
                 orf_genomic_positions=tuple(json.loads(row["orf_genomic_positions"])) if "orf_genomic_positions" in row.keys() else tuple(json.loads(row["utr_genomic_positions"])),
                 utr_start_tx=row["utr_start_tx"] if "utr_start_tx" in row.keys() else 0,
                 cds_tail_cds_start_offset=row["cds_tail_cds_start_offset"] if "cds_tail_cds_start_offset" in row.keys() else 0,
+                context_prefix_len=row["context_prefix_len"] if "context_prefix_len" in row.keys() else 0,
+                cds_start_phase=row["cds_start_phase"] if "cds_start_phase" in row.keys() else 0,
+                start_codon_tx=row["start_codon_tx"] if "start_codon_tx" in row.keys() else None,
             )
             for row in rows
         }
@@ -288,25 +283,13 @@ class Annotator:
         gained = self._annotate_start_gained(variant)
         effects.extend(gained)
         effects.extend(self._annotate_stop_gained(variant))
-        effects = self._collapse_predicted_stop_gained(effects)
-        effects = [effect for effect in effects if self._effect_passes_output_mode(effect)]
+        if self.filter_output:
+            effects = [effect for effect in effects if effect.has_evidence
+                       or (effect.consequence != "dStart_lost" and effect.kozak_strength_alt == "strong")
+                       or (effect.consequence in {"dStart_lost", "dStart_changed", "dKozak_changed"}
+                           and effect.kozak_strength_ref == "strong")]
         effects.sort(key=lambda item: (item.transcript_id, PRIORITY.get(item.consequence, 99), item.dorf_id))
         return effects
-
-    def _effect_passes_output_mode(self, effect: Effect) -> bool:
-        if self.include_predicted:
-            return True
-        if effect.has_evidence:
-            return True
-        if self.evidence_only:
-            return False
-        if effect.consequence == "dStart_gained":
-            return effect.kozak_strength_alt == "strong"
-        if effect.consequence == "dStop_gained":
-            return (effect.kozak_strength_alt or effect.kozak_strength_ref) == "strong"
-        if effect.consequence == "dKozak_changed":
-            return effect.kozak_strength_alt == "strong"
-        return False
 
     def _variant_passes_filters(self, variant: Variant) -> bool:
         if self.chromosomes and not any(alias in self.chromosomes for alias in chrom_aliases(variant.chrom)):
@@ -335,9 +318,12 @@ class Annotator:
                         continue
                     seen.add(dorf_id)
                     dorf = self.dorfs_by_id[dorf_id]
-                    low = dorf.genomic_start - (6 if dorf.strand == "+" else 0)
-                    high = dorf.genomic_end + (6 if dorf.strand == "-" else 0)
-                    if low <= span_end and variant.pos <= high:
+                    low = dorf.genomic_start - (4 if dorf.strand == "+" else 0)
+                    high = dorf.genomic_end + (4 if dorf.strand == "-" else 0)
+                    transcript = self.transcripts[dorf.transcript_id]
+                    positions = transcript.orf_genomic_positions or transcript.utr_genomic_positions
+                    upstream = positions[max(0, dorf.start_tx - 4):dorf.start_tx]
+                    if (low <= span_end and variant.pos <= high) or any(variant.pos <= pos <= span_end for pos in upstream):
                         candidates.append(dorf)
         return candidates
 
@@ -385,13 +371,25 @@ class Annotator:
             return positions[codon_tx]
         return None
 
-    def _classify_orf(self, transcript: Transcript, start_tx: int, end_tx: int, utr_start_tx: int | None = None) -> str:
+    def _classify_orf(
+        self, transcript: Transcript, start_tx: int, end_tx: int, utr_start_tx: int | None = None,
+        offset: int | None = None, delta: int = 0,
+    ) -> str:
+        prefix_len = transcript.context_prefix_len
+        cds_start = transcript.start_codon_tx
+        if offset is not None:
+            if offset < prefix_len:
+                prefix_len = max(offset, prefix_len + delta)
+            if cds_start is not None and offset < cds_start:
+                cds_start = max(offset, cds_start + delta)
+        if start_tx < prefix_len:
+            return ""
         utr_start = transcript.utr_start_tx if utr_start_tx is None else utr_start_tx
         stop_tx = end_tx - 3
         if start_tx >= utr_start and stop_tx >= utr_start:
             return "dORF"
-        if start_tx < utr_start <= stop_tx:
-            if (transcript.cds_tail_cds_start_offset + start_tx) % 3 != 0:
+        if cds_start is not None and cds_start < start_tx < utr_start <= stop_tx:
+            if (start_tx - cds_start) % 3 != 0:
                 return "doORF"
         return ""
 
@@ -438,53 +436,9 @@ class Annotator:
         effect.dorf_start, effect.dorf_end = self._alt_genomic_bounds(transcript, offset, delta, alt_len, start_tx, end_tx)
         utr_start = transcript.utr_start_tx if utr_start_tx is None else utr_start_tx
         effect.dist_cds = start_tx - utr_start
-        alt_class = self._classify_orf(transcript, start_tx, end_tx, utr_start)
+        alt_class = self._classify_orf(transcript, start_tx, end_tx, utr_start, offset, delta)
         if alt_class:
             effect.orf_class = alt_class
-
-    def _class_change_suffix(self, effect: Effect, ref_class: str) -> str:
-        return f";class={ref_class}>{effect.orf_class}" if effect.orf_class and effect.orf_class != ref_class else ""
-
-    def _first_changed_codon(self, ref_orf: str, alt_orf: str) -> tuple[str, str, str, str]:
-        limit = min(len(ref_orf), len(alt_orf)) - 2
-        for index in range(0, limit, 3):
-            ref_codon = ref_orf[index : index + 3]
-            alt_codon = alt_orf[index : index + 3]
-            if ref_codon != alt_codon:
-                return ref_codon, alt_codon, aa(ref_codon), aa(alt_codon)
-        return "", "", "", ""
-
-    def _kozak_detail(
-        self,
-        seq: str,
-        alt_seq: str,
-        ref_start_tx: int,
-        alt_start_tx: int,
-        ref_strength: str,
-        alt_strength: str,
-    ) -> str:
-        positions: list[str] = []
-        changes: list[str] = []
-        checks = (("-3", -3), ("+4", 3))
-        for label, relative_index in checks:
-            ref_index = ref_start_tx + relative_index
-            alt_index = alt_start_tx + relative_index
-            ref_base = seq[ref_index] if 0 <= ref_index < len(seq) else "N"
-            alt_base = alt_seq[alt_index] if 0 <= alt_index < len(alt_seq) else "N"
-            if ref_base != alt_base:
-                positions.append(label)
-                changes.append(f"{ref_base}>{alt_base}")
-        pos_text = ",".join(positions) if positions else ""
-        change_text = ",".join(changes) if changes else ""
-        return f"kozak={ref_strength}>{alt_strength};pos={pos_text};change={change_text}"
-
-    def _detail_with_kozak(self, detail: str, strength: str) -> str:
-        if not strength or any(part.startswith("kozak=") for part in detail.split(";")):
-            return detail
-        if ";class=" in detail:
-            before_class, class_suffix = detail.split(";class=", 1)
-            return f"{before_class};kozak={strength};class={class_suffix}"
-        return f"{detail};kozak={strength}"
 
     def _has_kozak_strength_change(
         self,
@@ -506,37 +460,6 @@ class Annotator:
                 return True
         return False
 
-    def _candidate_orf_rank(self, effect: Effect) -> tuple[int, int, int, int, int]:
-        strength = effect.kozak_strength_alt or effect.kozak_strength_ref
-        start_codon = effect.start_codon_alt or effect.start_codon_ref
-        return (
-            KOZAK_RANK.get(strength, 99),
-            0 if start_codon == "ATG" else 1,
-            effect.dorf_start_distance_from_cds_stop_nt,
-            effect.dorf_start,
-            effect.dorf_end,
-        )
-
-    def _best_candidate(self, effects: list[Effect]) -> Effect | None:
-        return min(effects, key=self._candidate_orf_rank) if effects else None
-
-    def _collapse_predicted_stop_gained(self, effects: list[Effect]) -> list[Effect]:
-        grouped: dict[tuple[str, int | None, str], list[Effect]] = {}
-        kept: list[Effect] = []
-        for effect in effects:
-            if effect.consequence == "dStop_gained" and not effect.has_evidence:
-                grouped.setdefault(
-                    (effect.transcript_id, effect.alternative_stop_position, effect.alternative_stop_codon),
-                    [],
-                ).append(effect)
-            else:
-                kept.append(effect)
-        for group in grouped.values():
-            best = self._best_candidate(group)
-            if best is not None:
-                kept.append(best)
-        return kept
-
     def _base_effect(self, dorf: DORF, variant: Variant) -> Effect:
         return Effect(
             chrom=variant.chrom,
@@ -556,7 +479,9 @@ class Annotator:
             start_codon_ref=dorf.start_codon,
             stop_codon_ref=dorf.stop_codon,
             kozak_strength_ref=dorf.kozak_strength,
-            ref_dorf_length_nt=dorf.length_nt,
+            kozak_sequence_ref=dorf.kozak_sequence,
+            kozak_sequence_alt=dorf.kozak_sequence,
+            orf_class_ref=dorf.orf_class,
             has_evidence=dorf.has_evidence,
             dorf_start=dorf.genomic_start,
             dorf_end=dorf.genomic_end,
@@ -571,6 +496,8 @@ class Annotator:
             return None
         alt_seq = apply_variant_to_sequence(seq, offset, ref, alt)
         effect = self._base_effect(dorf, variant)
+        effect.kozak_sequence_ref = kozak_context(seq, dorf.start_tx)
+        effect.kozak_strength_ref = kozak_strength(seq, dorf.start_tx)
         delta = len(alt) - len(ref)
         alt_utr_start = self._alt_utr_start(transcript, offset, delta)
         var_start = offset
@@ -582,9 +509,6 @@ class Annotator:
 
         if len(alt) < len(ref) and var_start <= dorf.start_tx and var_end >= dorf.end_tx:
             effect.consequence = "dStart_lost"
-            effect.start_codon_alt = ""
-            effect.alt_dorf_length_nt = 0
-            effect.detail = self._detail_with_kozak(f"start={dorf.start_codon}>;alt_start=false", effect.kozak_strength_ref)
             return effect
 
         start_shift = delta if var_end <= dorf.start_tx else 0
@@ -595,9 +519,9 @@ class Annotator:
         alt_stop_codon = alt_seq[alt_stop_start : alt_stop_start + 3] if 0 <= alt_stop_start <= len(alt_seq) - 3 else ""
         effect.start_codon_alt = alt_start_codon
         effect.stop_codon_alt = alt_stop_codon
+        effect.kozak_sequence_alt = kozak_context(alt_seq, alt_start) if alt_start_codon else ""
         effect.kozak_strength_alt = kozak_strength(alt_seq, alt_start) if alt_start_codon else ""
         effect.alt_dorf_length_nt = alt_end - alt_start
-        effect.dorf_length_delta_nt = effect.alt_dorf_length_nt - dorf.length_nt
         kozak_changed = self._has_kozak_strength_change(
             seq, alt_seq, dorf.start_tx, alt_start, effect.kozak_strength_ref, effect.kozak_strength_alt
         )
@@ -605,46 +529,24 @@ class Annotator:
         if overlaps_start:
             if alt_start_codon not in self.start_codons:
                 effect.consequence = "dStart_lost"
+                effect.alt_dorf_length_nt = None
                 self._fill_alternative_start(effect, transcript, dorf, alt_seq, alt_start, offset, delta, len(alt), alt_stop_start)
-                detail = f"start={dorf.start_codon}>{alt_start_codon};alt_start={'true' if effect.alternative_start_found else 'false'}"
-                if effect.alternative_start_found:
-                    class_suffix = self._class_change_suffix(effect, dorf.orf_class)
-                    detail += (
-                        f";alt_start_codon={effect.alternative_start_codon}"
-                        f";alt_start_pos={effect.alternative_start_position}"
-                        f";alt_start_kozak={effect.alternative_start_kozak_strength}"
-                        f";new_len={effect.alt_dorf_length_nt}"
-                        f"{class_suffix}"
-                    )
-                effect.detail = self._detail_with_kozak(detail, effect.kozak_strength_ref)
                 return effect
             if alt_start_codon != dorf.start_codon:
                 effect.consequence = "dStart_changed"
-                effect.detail = self._detail_with_kozak(
-                    f"start={dorf.start_codon}>{alt_start_codon}",
-                    effect.kozak_strength_alt or effect.kozak_strength_ref,
-                )
+                effect.alt_dorf_length_nt = None
+                self._fill_first_downstream_stop(effect, transcript, dorf, alt_seq, alt_start, offset, delta, len(alt))
+                effect.stop_codon_alt = effect.alternative_stop_codon
                 return effect
 
         if overlaps_stop:
             if alt_stop_codon not in self.stop_codons:
                 effect.consequence = "dStop_lost"
+                effect.alt_dorf_length_nt = None
                 self._fill_alternative_stop(effect, transcript, dorf, alt_seq, alt_stop_start, offset, delta, len(alt))
-                detail = f"stop={dorf.stop_codon}>{alt_stop_codon};alt_stop={'true' if effect.alternative_stop_found else 'false'}"
-                if effect.alternative_stop_found:
-                    class_suffix = self._class_change_suffix(effect, dorf.orf_class)
-                    detail += (
-                        f";alt_stop_codon={effect.alternative_stop_codon}"
-                        f";alt_stop_pos={effect.alternative_stop_position}"
-                        f";new_len={effect.alt_dorf_length_nt}"
-                        f";extension={effect.extension_length_nt}"
-                        f"{class_suffix}"
-                    )
-                effect.detail = self._detail_with_kozak(detail, effect.kozak_strength_ref)
                 return effect
             if alt_stop_codon != dorf.stop_codon:
                 effect.consequence = "dStop_changed"
-                effect.detail = self._detail_with_kozak(f"stop={dorf.stop_codon}>{alt_stop_codon}", effect.kozak_strength_ref)
                 return effect
 
         if overlaps_dorf and len(ref) != len(alt):
@@ -654,48 +556,18 @@ class Annotator:
                 new_stop = self._first_internal_new_stop(ref_orf, alt_orf)
                 if new_stop is not None:
                     stop_tx = alt_start + new_stop
-                    new_len = new_stop + 3
                     effect.consequence = "dStop_gained"
                     effect.alternative_stop_codon = alt_seq[stop_tx : stop_tx + 3]
                     effect.alternative_stop_position = self._alt_index_to_genomic(transcript, offset, delta, len(alt), stop_tx)
-                    effect.alt_dorf_length_nt = new_len
-                    effect.truncation_length_nt = dorf.length_nt - new_len
+                    effect.alt_dorf_length_nt = new_stop + 3
                     self._set_alt_orf_output(effect, transcript, offset, delta, len(alt), alt_start, stop_tx + 3, alt_utr_start)
-                    effect.detail = (
-                        f"new_stop={effect.alternative_stop_codon};new_stop_pos={effect.alternative_stop_position}"
-                        f";new_len={new_len};truncation={effect.truncation_length_nt}{self._class_change_suffix(effect, dorf.orf_class)}"
-                    )
-                    effect.detail = self._detail_with_kozak(effect.detail, effect.kozak_strength_ref)
                     return effect
                 effect.consequence = "dInframe"
                 self._set_alt_orf_output(effect, transcript, offset, delta, len(alt), alt_start, alt_end, alt_utr_start)
-                effect.detail = self._detail_with_kozak(
-                    f"len={dorf.length_nt}>{effect.alt_dorf_length_nt}{self._class_change_suffix(effect, dorf.orf_class)}",
-                    effect.kozak_strength_ref,
-                )
                 return effect
             effect.consequence = "dFrameshift"
-            self._fill_first_downstream_stop(effect, transcript, dorf, alt_seq, dorf.start_tx, offset, delta, len(alt))
-            if effect.alternative_stop_found:
-                class_suffix = self._class_change_suffix(effect, dorf.orf_class)
-                if effect.alt_dorf_length_nt < dorf.length_nt:
-                    effect.truncation_length_nt = dorf.length_nt - effect.alt_dorf_length_nt
-                    effect.detail = (
-                        f"truncated=true;new_stop={effect.alternative_stop_codon}"
-                        f";new_stop_pos={effect.alternative_stop_position};new_len={effect.alt_dorf_length_nt}"
-                        f"{class_suffix}"
-                    )
-                    effect.detail = self._detail_with_kozak(effect.detail, effect.kozak_strength_ref)
-                else:
-                    effect.extension_length_nt = effect.alt_dorf_length_nt - dorf.length_nt
-                    effect.detail = (
-                        f"truncated=false;downstream_stop=true;new_stop={effect.alternative_stop_codon}"
-                        f";new_stop_pos={effect.alternative_stop_position};new_len={effect.alt_dorf_length_nt}"
-                        f";extension={effect.extension_length_nt}{class_suffix}"
-                    )
-                    effect.detail = self._detail_with_kozak(effect.detail, effect.kozak_strength_ref)
-            else:
-                effect.detail = self._detail_with_kozak("truncated=false;downstream_stop=false", effect.kozak_strength_ref)
+            effect.alt_dorf_length_nt = None
+            self._fill_first_downstream_stop(effect, transcript, dorf, alt_seq, alt_start, offset, delta, len(alt))
             return effect
 
         if overlaps_dorf:
@@ -704,39 +576,20 @@ class Annotator:
             new_stop = self._first_internal_new_stop(ref_orf, alt_orf)
             if new_stop is not None:
                 stop_tx = dorf.start_tx + new_stop
-                new_len = new_stop + 3
                 effect.consequence = "dStop_gained"
                 effect.alternative_stop_codon = alt_seq[stop_tx : stop_tx + 3]
                 effect.alternative_stop_position = self._codon_start_pos(transcript, stop_tx)
-                effect.alt_dorf_length_nt = new_len
-                effect.truncation_length_nt = dorf.length_nt - new_len
+                effect.alt_dorf_length_nt = new_stop + 3
                 self._set_orf_output(effect, transcript, dorf.start_tx, stop_tx + 3, alt_utr_start)
-                effect.detail = (
-                    f"new_stop={effect.alternative_stop_codon};new_stop_pos={effect.alternative_stop_position}"
-                    f";new_len={new_len};truncation={effect.truncation_length_nt}{self._class_change_suffix(effect, dorf.orf_class)}"
-                )
-                effect.detail = self._detail_with_kozak(effect.detail, effect.kozak_strength_ref)
                 return effect
-            ref_codon, alt_codon, ref_aa, alt_aa = self._first_changed_codon(ref_orf, alt_orf)
             if kozak_changed:
                 effect.consequence = "dKozak_changed"
-                effect.detail = self._kozak_detail(
-                    seq, alt_seq, dorf.start_tx, alt_start, effect.kozak_strength_ref, effect.kozak_strength_alt
-                )
                 return effect
-            if translate(ref_orf) == translate(alt_orf):
-                effect.consequence = "dSynonymous"
-                effect.detail = self._detail_with_kozak(f"codon={ref_codon}>{alt_codon}", effect.kozak_strength_ref)
-            else:
-                effect.consequence = "dMissense"
-                effect.detail = self._detail_with_kozak(f"codon={ref_codon}>{alt_codon};aa={ref_aa}>{alt_aa}", effect.kozak_strength_ref)
+            effect.consequence = "dSynonymous" if translate(ref_orf) == translate(alt_orf) else "dMissense"
             return effect
 
         if kozak_changed:
             effect.consequence = "dKozak_changed"
-            effect.detail = self._kozak_detail(
-                seq, alt_seq, dorf.start_tx, alt_start, effect.kozak_strength_ref, effect.kozak_strength_alt
-            )
             return effect
         return None
 
@@ -780,8 +633,8 @@ class Annotator:
         effect.alternative_start_codon = seq[start : start + 3]
         effect.alternative_start_position = self._alt_index_to_genomic(transcript, offset, delta, alt_len, start)
         effect.alternative_start_kozak_strength = kozak_strength(seq, start)
+        effect.alternative_start_kozak_sequence = kozak_context(seq, start)
         effect.alt_dorf_length_nt = alt_end_tx - start
-        effect.dorf_length_delta_nt = effect.alt_dorf_length_nt - dorf.length_nt
         self._set_alt_orf_output(effect, transcript, offset, delta, alt_len, start, alt_end_tx, self._alt_utr_start(transcript, offset, delta))
 
     def _fill_alternative_stop(
@@ -792,9 +645,7 @@ class Annotator:
                 effect.alternative_stop_found = True
                 effect.alternative_stop_codon = seq[stop : stop + 3]
                 effect.alternative_stop_position = self._alt_index_to_genomic(transcript, offset, delta, alt_len, stop)
-                effect.extension_length_nt = stop - original_stop
                 effect.alt_dorf_length_nt = stop + 3 - dorf.start_tx
-                effect.dorf_length_delta_nt = effect.alt_dorf_length_nt - dorf.length_nt
                 self._set_alt_orf_output(effect, transcript, offset, delta, alt_len, dorf.start_tx, stop + 3, self._alt_utr_start(transcript, offset, delta))
                 return
 
@@ -807,7 +658,6 @@ class Annotator:
                 effect.alternative_stop_codon = seq[stop : stop + 3]
                 effect.alternative_stop_position = self._alt_index_to_genomic(transcript, offset, delta, alt_len, stop)
                 effect.alt_dorf_length_nt = stop + 3 - start
-                effect.dorf_length_delta_nt = effect.alt_dorf_length_nt - dorf.length_nt
                 self._set_alt_orf_output(effect, transcript, offset, delta, alt_len, start, stop + 3, self._alt_utr_start(transcript, offset, delta))
                 return
 
@@ -824,7 +674,6 @@ class Annotator:
     def _annotate_start_gained(self, variant: Variant) -> list[Effect]:
         effects: list[Effect] = []
         for transcript in self._candidate_transcripts(variant):
-            transcript_effects: list[Effect] = []
             allele = self._variant_as_transcript_allele(transcript, variant)
             if allele is None:
                 continue
@@ -854,14 +703,14 @@ class Annotator:
                 length = stop + 3 - start
                 if length < self.min_length or length > self.max_length:
                     continue
-                orf_class = self._classify_orf(transcript, start, stop + 3, alt_utr_start)
+                orf_class = self._classify_orf(transcript, start, stop + 3, alt_utr_start, offset, delta)
                 if not orf_class:
                     continue
                 bounds = self._alt_genomic_bounds(transcript, offset, delta, len(alt), start, stop + 3)
                 if bounds == (0, 0):
                     continue
                 dummy = DORF(
-                    dorf_id=f"{transcript.transcript_id}:{orf_class}:novel_start:{variant.pos}:{variant.alt}",
+                    dorf_id=f"{transcript.transcript_id}:{orf_class}:novel_start:{variant.pos}:{variant.alt}:{start}:{stop + 3}",
                     transcript_id=transcript.transcript_id,
                     gene_id=transcript.gene_id,
                     gene_name=transcript.gene_name,
@@ -890,12 +739,7 @@ class Annotator:
                 effect.kozak_strength_alt = dummy.kozak_strength
                 effect.has_evidence = False
                 effect.alt_dorf_length_nt = dummy.length_nt
-                stop_pos = self._alt_index_to_genomic(transcript, offset, delta, len(alt), stop)
-                effect.detail = f"new_start={alt_codon};new_stop={dummy.stop_codon};new_stop_pos={stop_pos};new_len={length};kozak={dummy.kozak_strength}"
-                transcript_effects.append(effect)
-            best = self._best_candidate(transcript_effects)
-            if best is not None:
-                effects.append(best)
+                effects.append(effect)
         return effects
 
     def _annotate_stop_gained(self, variant: Variant) -> list[Effect]:
@@ -936,7 +780,7 @@ class Annotator:
                     length = stop + 3 - start
                     if length < self.min_length or length > self.max_length:
                         continue
-                    orf_class = self._classify_orf(transcript, start, stop + 3, alt_utr_start)
+                    orf_class = self._classify_orf(transcript, start, stop + 3, alt_utr_start, offset, delta)
                     if not orf_class:
                         continue
                     bounds = self._alt_genomic_bounds(transcript, offset, delta, len(alt), start, stop + 3)
@@ -945,7 +789,7 @@ class Annotator:
                     start_codon = alt_seq[start : start + 3]
                     start_kozak = kozak_strength(alt_seq, start)
                     dummy = DORF(
-                        dorf_id=f"{transcript.transcript_id}:{orf_class}:novel_stop:{variant.pos}:{variant.alt}:{start}",
+                        dorf_id=f"{transcript.transcript_id}:{orf_class}:novel_stop:{variant.pos}:{variant.alt}:{start}:{stop + 3}",
                         transcript_id=transcript.transcript_id,
                         gene_id=transcript.gene_id,
                         gene_name=transcript.gene_name,
@@ -974,8 +818,6 @@ class Annotator:
                     effect.kozak_strength_alt = start_kozak
                     effect.has_evidence = False
                     effect.alt_dorf_length_nt = dummy.length_nt
-                    stop_pos = self._alt_index_to_genomic(transcript, offset, delta, len(alt), stop)
-                    effect.detail = f"new_stop={alt_codon};new_stop_pos={stop_pos};new_len={length};kozak={dummy.kozak_strength}"
                     effects.append(effect)
         return effects
 

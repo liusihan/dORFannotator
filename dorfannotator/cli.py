@@ -9,7 +9,7 @@ from .annotator import Annotator, EffectTsvWriter, read_tsv_variants, read_vcf
 from .build import build_database
 
 
-def annotate_worker(db_path: str, variants, chromosomes, region, mane_only, include_predicted, evidence_only):
+def annotate_worker(db_path: str, variants, chromosomes, region, mane_only, filter_output=False):
     load_chromosomes = sorted({variant.chrom for variant in variants})
     annotator = Annotator(
         db_path,
@@ -17,8 +17,7 @@ def annotate_worker(db_path: str, variants, chromosomes, region, mane_only, incl
         region=region,
         load_chromosomes=load_chromosomes,
         mane_only=mane_only,
-        include_predicted=include_predicted,
-        evidence_only=evidence_only,
+        filter_output=filter_output,
     )
     try:
         return annotator.annotate_batch(variants)
@@ -50,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     build.add_argument("--stop-codons", default="TAG,TAA,TGA")
     build.add_argument("--min-length", type=int, default=30)
     build.add_argument("--max-length", type=int, default=303)
-    build.add_argument("--mane-only", action="store_true", help="Build only transcripts tagged as MANE in the GTF")
+    build.add_argument("--mane", dest="mane_only", action="store_true", help="Build only transcripts tagged as MANE in the GTF")
     build.add_argument("--mane-transcripts", help="File containing MANE transcript IDs, one per line")
     build.add_argument("--verbose", action="store_true")
 
@@ -64,10 +63,8 @@ def main(argv: list[str] | None = None) -> int:
     annotate.add_argument("--region", help="Genomic region filter, e.g. chr1:1000000-2000000")
     annotate.add_argument("--threads", type=int, default=1)
     annotate.add_argument("--batch-size", type=int, default=10000)
-    annotate.add_argument("--mane-only", action="store_true", help="Only output MANE transcript annotations")
-    output_mode = annotate.add_mutually_exclusive_group()
-    output_mode.add_argument("--include-predicted", action="store_true", help="Include all sequence-predicted ORF consequences")
-    output_mode.add_argument("--evidence-only", action="store_true", help="Only output consequences on translated-evidence ORFs")
+    annotate.add_argument("--mane", dest="mane_only", action="store_true", help="Only output MANE transcript annotations")
+    annotate.add_argument("--filter", dest="filter_output", action="store_true", help="Report annotations with translation evidence or a strong Kozak context")
     annotate.add_argument("--verbose", action="store_true")
 
     args = parser.parse_args(argv)
@@ -99,8 +96,7 @@ def main(argv: list[str] | None = None) -> int:
                 chromosomes=chromosomes,
                 region=args.region,
                 mane_only=args.mane_only,
-                include_predicted=args.include_predicted,
-                evidence_only=args.evidence_only,
+                filter_output=args.filter_output,
             )
             try:
                 batch = []
@@ -128,8 +124,7 @@ def main(argv: list[str] | None = None) -> int:
                                 chromosomes,
                                 args.region,
                                 args.mane_only,
-                                args.include_predicted,
-                                args.evidence_only,
+                                args.filter_output,
                             )
                         )
                         batch = []
@@ -144,8 +139,7 @@ def main(argv: list[str] | None = None) -> int:
                             chromosomes,
                             args.region,
                             args.mane_only,
-                            args.include_predicted,
-                            args.evidence_only,
+                            args.filter_output,
                         )
                     )
                 for future in pending:

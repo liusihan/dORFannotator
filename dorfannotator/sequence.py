@@ -34,8 +34,8 @@ def fetch_sequence(fasta: dict[str, str], chrom: str, start: int, end: int) -> s
 
 
 def kozak_context(seq: str, start_index: int) -> str:
-    left = max(0, start_index - 6)
-    right = min(len(seq), start_index + 7)
+    left = max(0, start_index - 4)
+    right = min(len(seq), start_index + 4)
     return seq[left:right]
 
 
@@ -43,6 +43,8 @@ def kozak_strength(seq: str, start_index: int) -> str:
     minus3 = seq[start_index - 3].upper() if start_index >= 3 else "N"
     plus4_index = start_index + 3
     plus4 = seq[plus4_index].upper() if plus4_index < len(seq) else "N"
+    if minus3 not in {"A", "C", "G", "T"} or plus4 not in {"A", "C", "G", "T"}:
+        return "NA"
     minus3_ok = minus3 in {"A", "G"}
     plus4_ok = plus4 == "G"
     if minus3_ok and plus4_ok:
