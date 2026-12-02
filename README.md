@@ -101,12 +101,6 @@ dORFannotator annotate \
 | `--mane` | Restrict build or annotation to MANE transcripts. |
 | `--filter` | Optional annotate-only filter: retain annotations with translation evidence or a strong Kozak context. |
 
-
-```bash
-dORFannotator annotate --db db/gencode.v45.db --tsv variants.tsv --out annotated.tsv --filter
-```
-
-
 ---
 
 ## Examples
@@ -165,10 +159,6 @@ Coordinates are 1-based genomic positions. `orf_class` must be `dORF` or `doORF`
 ### Annotation output
 
 The standalone annotator writes a TSV with 31 fixed columns.
-
-```text
-chrom  pos  ref  alt  gene  transcript  mane  strand  orf_class  csq  evidence  dorf_count  dorf_start  dorf_end  dist_cds  dstart_codon  TIS_type  kozak_seq  kozak_strength  dstop_codon  dORF_AA_LENGTH  alt_start  alt_start_codon  alt_start_pos  alt_start_TIS_type  alt_start_kozak_seq  alt_start_kozak_strength  alt_stop  alt_stop_codon  alt_stop_pos  orf_class_change
-```
 
 | Columns | Meaning |
 |---|---|
