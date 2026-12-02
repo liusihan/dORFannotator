@@ -101,9 +101,6 @@ dORFannotator annotate \
 | `--mane` | Restrict build or annotation to MANE transcripts. |
 | `--filter` | Optional annotate-only filter: retain annotations with translation evidence or a strong Kozak context. |
 
-By default, all recognized consequences are reported without a translation-evidence or initiation-strength output requirement. All distinct valid novel-start and stop-gained candidates are reported. Each new start is paired with its first downstream in-frame stop. For a new stop, all qualifying upstream in-frame starts without an intervening in-frame stop are retained. Candidates are not ranked against each other; by default, neither codon identity nor Kozak strength is used to remove valid candidates. The former combined initiation-prediction ranking has been removed. Internal novel-candidate IDs include their alternate-transcript start and end indices so candidates within the same inserted or replaced allele remain distinct. The existing candidate-enumeration loops already visit each start/end combination once; no global merging is performed. Explicit `--mane`, `--chr`, and `--region` restrictions and the database ORF definitions still apply. `--include-predicted`, `--evidence-only`, and `--mane-only` are no longer accepted; use `--mane` for both `build` and `annotate`.
-
-With `annotate --filter`, each annotation is retained if it has recorded ORF translation evidence or its main `kozak_strength` field is strong. For `dStart_changed` and `dKozak_changed`, either reference or alternate strength may be strong, including `strong>strong`. `dStart_lost` uses the destroyed reference start's strength; a strong rescue start alone does not qualify. Other consequences use the affected ORF's alternate start context. Missing strength does not qualify without evidence. This optional filter applies to all consequence classes, dORFs and doORFs, and uses only the classical -3/+4 Kozak definition, independently of the start-codon identity. It runs after candidate generation and does not select one candidate over another; all passing records remain. The output still has 31 columns, and no database rebuild is needed.
 
 ```bash
 dORFannotator annotate --db db/gencode.v45.db --tsv variants.tsv --out annotated.tsv --filter
@@ -121,7 +118,7 @@ tests/test.tsv
 tests/test.output.tsv
 ```
 
-The existing `tests/test.output.tsv` is a legacy output example; regenerate it with the updated annotator to obtain the 31-column output.
+The existing `tests/test.output.tsv` is a legacy output example.
 
 Download `gencode.v45.db.zip` from the Zenodo record (https://doi.org/10.5281/zenodo.24149105) and extract it:
 
@@ -167,7 +164,7 @@ Coordinates are 1-based genomic positions. `orf_class` must be `dORF` or `doORF`
 
 ### Annotation output
 
-The standalone annotator writes a TSV with 31 fixed columns. Missing or inapplicable values are empty cells; booleans are `true`/`false`. The `detail` column is replaced by structured fields:
+The standalone annotator writes a TSV with 31 fixed columns.
 
 ```text
 chrom  pos  ref  alt  gene  transcript  mane  strand  orf_class  csq  evidence  dorf_count  dorf_start  dorf_end  dist_cds  dstart_codon  TIS_type  kozak_seq  kozak_strength  dstop_codon  dORF_AA_LENGTH  alt_start  alt_start_codon  alt_start_pos  alt_start_TIS_type  alt_start_kozak_seq  alt_start_kozak_strength  alt_stop  alt_stop_codon  alt_stop_pos  orf_class_change
@@ -188,22 +185,6 @@ chrom  pos  ref  alt  gene  transcript  mane  strand  orf_class  csq  evidence  
 | `alt_start`, `alt_start_*` | Only for `dStart_lost`: whether a replacement start was found, its codon, position, type, window and strength. |
 | `alt_stop`, `alt_stop_*` | Only for `dStop_lost`/`dFrameshift`: whether a replacement stop was found, its codon and position. |
 | `orf_class_change` | Reference-to-alternate class, only when changed. |
-
-Consequence-specific values:
-
-| Consequence | Start and Kozak fields | Stop and length fields |
-|---|---|---|
-| `dStart_gained` | Alternate codon, type, window and strength only. | New ORF stop and complete alternate AA length. |
-| `dStart_lost` | `dstart_codon=ref>alt`; type, window and strength describe the destroyed reference start. Replacement-start fields are separate. | Original reference stop; AA length describes the rescued ORF if a replacement start was found, otherwise empty. |
-| `dStart_changed` | Codon, type, window and strength all use `ref>alt`, including `strong>strong`. | Alternate ORF stop and complete AA length are reported even when unchanged. |
-| `dKozak_changed` | Single codon/type; window and strength use `ref>alt`. | Retained stop and complete alternate AA length. |
-| `dStop_gained` | Alternate start background, single values. | Newly gained stop and complete alternate AA length. |
-| `dStop_lost` | Retained start background, single values. | `dstop_codon=ref>alt` at the disrupted stop; replacement stop is in `alt_stop_*`. AA length is empty if no replacement stop was found. |
-| `dStop_changed` | Retained start background, single values. | `dstop_codon=ref>alt`; complete alternate AA length. |
-| `dFrameshift` | Retained start background, single values. | `dstop_codon` is the reference stop; `alt_stop_*` describes the first stop in the new frame. AA length is empty if no such stop was found. |
-| `dInframe`, `dMissense`, `dSynonymous` | Retained start background, single values. | Alternate/retained stop and complete alternate AA length. |
-
-Replacement start/stop positions are the 1-based genomic coordinate of the codon's first base in transcript direction, including on the minus strand. Existing reference-coordinate anchoring for bases within an inserted or replaced allele is retained. `alt_stop=false` means no replacement was found in the available alternate sequence, not proof that none exists beyond it. Unused replacement columns are empty. No `init_pred`, `Modification_type`, reference AA length, codon/amino-acid changes, or truncation/extension columns are output.
 
 dORFannotator reports the following consequence terms:
 
@@ -228,10 +209,6 @@ Kozak strength uses the canonical −3 A/G and +4 G rule:
 | `strong` | Both positions match. |
 | `moderate` | One position matches. |
 | `weak` | Neither position matches. |
-
-New databases retain up to 4 additional upstream transcript bases, using spliced 5' UTR sequence when needed, and store 8-nt Kozak windows (positions -4 through +4, with no position 0). The `context_prefix_len` transcript column marks these context bases, which are excluded from ORF start searches. Variant candidate padding is 4 bp, with spliced upstream context positions also indexed. The classical `kozak_strength` is retained; no combined initiation-strength prediction is output or used as a reporting cutoff. If the annotated transcript provides insufficient upstream sequence, the window remains shorter; missing or ambiguous -3/+4 bases are stored as `NA` internally and exported as empty strength cells.
-
-Predicted doORFs require a complete GTF `start_codon`: their start must follow its first base and lie in a different frame. The nullable `start_codon_tx` transcript column stores this anchor; it can be negative when the CDS tail is truncated. Missing start annotations disable doORF prediction but retain dORF prediction. Complete `stop_codon` annotations define the 3' UTR boundary: stop bases are excluded from `utr_sequence` and retained exactly once in the internal ORF sequence, including across splice junctions. Without a complete stop annotation, the supplied UTR boundaries are retained. CDS phase is retained as metadata; it is not used as a substitute start annotation. Translated-evidence ORFs retain their supplied class labels. Rebuild databases to apply these rules; ORF counts and `dist_cds` values may change. Older databases remain readable but do not acquire missing annotation anchors automatically.
 
 ---
 
