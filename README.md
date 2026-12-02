@@ -114,11 +114,12 @@ tests/test.output.tsv
 
 The existing `tests/test.output.tsv` is a legacy output example.
 
-Download `gencode.v45.db.zip` from the Zenodo record (https://doi.org/10.5281/zenodo.24149105) and extract it:
+Download `gencode.v45.db.gz` from the Zenodo record (https://doi.org/10.5281/zenodo.24149105) and extract it:
 
 ```bash
 mkdir -p db
-unzip gencode.v45.db.zip -d db
+cd db
+gunzip gencode.v45.db.gz
 ```
 
 Run the example annotation:
